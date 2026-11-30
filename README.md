@@ -85,9 +85,13 @@ are per-room, from actual sockets. Non-members are rejected from room channels.
 ## Encryption — the honest version
 
 - **Identity:** on signup, your browser generates an ECDH P-256 keypair. The
-  public key is uploaded; the **private key never leaves your browser** — it is
-  encrypted with a key derived from your password (PBKDF2, 100k iterations,
-  AES-GCM) and stored in `localStorage`. Your password unlocks it on login.
+  public key is uploaded; the private key is encrypted with a key derived
+  from your password (PBKDF2, 100k iterations, AES-GCM) and stored in
+  `localStorage`. Your password unlocks it on login. A copy of that same
+  password-wrapped blob is also stored on the server as a backup, so your
+  chats follow you to a new device — the server stores it opaque and cannot
+  unwrap it without your password, but anyone with the backup AND your
+  password could restore your identity.
 - **Room keys:** each room has a random 256-bit AES-GCM key, generated in the
   creator's browser. It is wrapped for each member with ECDH + HKDF + AES-KW,
   so only that member can unwrap it. The server stores wrapped keys only.
@@ -106,10 +110,16 @@ are per-room, from actual sockets. Non-members are rejected from room channels.
   to a room. This is true of every web-based E2EE chat; Polar does not claim
   otherwise. If you don't trust the person running the server, don't use their
   instance — run your own (that's the point of the one-key deploy).
-- **Losing your password loses your private key**, and with it your old
-  messages on a new device. There is no password reset for encryption keys.
-  A room member can re-invite you so you can read new messages, but old
-  history stays locked. (Key backup/export is a planned v2 item.)
+- **Losing your password still loses your old history.** A password reset
+  (via the email on your account — add one at signup or from your profile)
+  creates a fresh identity, because the old password-wrapped key cannot be
+  unwrapped with a new password. Room keys were wrapped for the old public
+  key, so after a reset you rejoin rooms with their invite codes to read
+  messages again. Without the codes, a room member can re-invite you. If
+  you never set an email, there is no reset — keep your password safe.
+- **Password reset needs email configured.** Reset links are emailed via
+  `SMTP_URL` / `MAIL_FROM` (see `.env.example`). Without them, the link is
+  only logged to the server console and no email is sent.
 - **No forward secrecy in v1.** Room keys don't rotate yet; if a room key
   ever leaks, past messages in that room could be decrypted. Key rotation is
   a planned v2 item.
@@ -122,7 +132,7 @@ are per-room, from actual sockets. Non-members are rejected from room channels.
 
 Yes — voice calls work. Audio-only in v1 (Opus), peer-to-peer WebRTC mesh:
 
-- Click **📞 Call** in a room header. Media flows directly between browsers;
+- Click **Call** in a room header. Media flows directly between browsers;
   the server only relays signalling (offers/answers/ICE).
 - Mute/unmute and leave from the in-call bar. Calls cap at **5 people** in v1
   (mesh = every peer sends a stream to every other peer). Bigger groups need
@@ -139,9 +149,10 @@ Yes — voice calls work. Audio-only in v1 (Opus), peer-to-peer WebRTC mesh:
 ```
 server.js            entry point — env checks, fail-fast, static + API + sockets
 server/
-  models.js          User / Room / Message schemas (ciphertext only)
+  models.js          User / Room / Message / PasswordReset schemas (ciphertext only)
   auth.js            JWT helpers + Express auth middleware
   routes.js          REST API: auth, users, rooms, messages
+  mail.js            outgoing mail (password-reset links via SMTP_URL)
   socket.js          Socket.io: rooms, messages, typing, presence, call signalling
 public/
   index.html         app shell (Polar look: Josefin Sans, #f5f3f5 / #13293D, #1E88E5)
@@ -156,9 +167,14 @@ old/                 untouched v1 files + old/index-v1-legacy.html (backup of v1
 ## API sketch
 
 ```
-POST /api/auth/signup {username, displayName, password, bio?, avatarUrl?, publicKeyJwk, signupCode?}  (signupCode required only when SIGNUP_CODE is set)
+POST /api/auth/signup {username, displayName, password, bio?, avatarUrl?, publicKeyJwk, signupCode?, email?}  (signupCode required only when SIGNUP_CODE is set)
 POST /api/auth/login  {username, password}            -> {token, user}
 GET  /api/auth/me                                     -> {user}
+PATCH /api/auth/me {email}                            -> set/clear the reset email
+POST /api/auth/forgot {email}                         -> {ok:true} (always; reset link emailed, 1 hour)
+POST /api/auth/reset {token, password}                -> {ok:true} (single-use; makes a fresh identity)
+POST /api/auth/key-backup {ciphertext, iv, salt}      -> store/replace the wrapped-key backup
+GET  /api/auth/key-backup                             -> {wrappedPrivateKey} (null when none)
 POST /api/auth/public-key {publicKeyJwk}              -> rotate keys on a new device
 GET  /api/users/:username                             -> {user} (public key for inviting)
 POST /api/rooms {name, wrappedRoomKey, inviteWrappedRoomKey}

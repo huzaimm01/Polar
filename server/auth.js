@@ -56,6 +56,8 @@ function requireOwner(req, res, next) {
 }
 
 // Public user shape — never includes passwordHash or anything private.
+// The email is included only for the user's own record (see selfUser);
+// other users never see it.
 function publicUser(user) {
   return {
     id: user._id.toString(),
@@ -69,4 +71,10 @@ function publicUser(user) {
   };
 }
 
-module.exports = { initAuth, signToken, verifyToken, requireAuth, requireOwner, isOwnerUser, publicUser };
+// The logged-in user's own record: publicUser plus their email (needed to
+// pre-fill the profile field and to know whether reset is set up).
+function selfUser(user) {
+  return { ...publicUser(user), email: user.email || '' };
+}
+
+module.exports = { initAuth, signToken, verifyToken, requireAuth, requireOwner, isOwnerUser, publicUser, selfUser };

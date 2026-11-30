@@ -41,6 +41,33 @@
                         <button type="submit" class="btn btn-primary w-full">Log in</button>
                         <div class="switch-form">
                             <p>Don&rsquo;t have an account? <a href="#" id="switch-to-signup">Sign up</a></p>
+                            <p><a href="#" id="switch-to-forgot">Forgot password?</a></p>
+                        </div>
+                    </form>
+
+                    <!-- Forgot Password Form -->
+                    <form id="forgot-form" class="hide">
+                        <h2 class="floe-title">Reset password</h2>
+                        <div class="form-group">
+                            <label for="forgot-email" class="form-label">Email</label>
+                            <input type="email" id="forgot-email" class="form-input" required>
+                        </div>
+                        <button type="submit" class="btn btn-primary w-full">Send reset link</button>
+                        <div class="switch-form">
+                            <p><a href="#" id="forgot-to-login">Back to log in</a></p>
+                        </div>
+                    </form>
+
+                    <!-- Reset Password Form -->
+                    <form id="reset-form" class="hide">
+                        <h2 class="floe-title">New password</h2>
+                        <div class="form-group">
+                            <label for="reset-password" class="form-label">New password</label>
+                            <input type="password" id="reset-password" class="form-input" required>
+                        </div>
+                        <button type="submit" class="btn btn-primary w-full">Reset password</button>
+                        <div class="switch-form">
+                            <p><a href="#" id="reset-to-login">Back to log in</a></p>
                         </div>
                     </form>
 
@@ -54,6 +81,11 @@
                         <div class="form-group">
                             <label for="signup-username" class="form-label">Username</label>
                             <input type="text" id="signup-username" class="form-input" required>
+                        </div>
+                        <div class="form-group">
+                            <label for="signup-email" class="form-label">Email</label>
+                            <input type="email" id="signup-email" class="form-input">
+                            <p class="floe-note">Optional — only used for password reset.</p>
                         </div>
                         <div class="form-group">
                             <label for="signup-password" class="form-label">Password</label>
@@ -107,7 +139,13 @@
                             <img id="user-pfp" src="" alt="Profile" class="sky-avatar">
                             <span id="user-status" class="status-indicator status-online"></span>
                         </div>
-                        <h2 id="user-name" class="sky-name">Loading...</h2>
+                        <div class="sky-identity">
+                            <h2 id="user-name" class="sky-name">Loading...</h2>
+                            <div class="profile-email-row">
+                                <input id="profile-email" type="email" class="form-input" placeholder="Email for password reset" maxlength="120">
+                                <button id="save-email-button" class="btn">Save</button>
+                            </div>
+                        </div>
                     </section>
 
                     <section class="sky-constellation">

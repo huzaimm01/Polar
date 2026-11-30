@@ -3,9 +3,13 @@
  *
  * How it works (honest version):
  *  - Each user has an ECDH P-256 keypair. The public key is uploaded on signup.
- *    The private key NEVER leaves the browser: it is encrypted with a key
- *    derived from the user's password (PBKDF2, 100k iterations) via AES-GCM
- *    and stored in localStorage.
+ *    The private key is encrypted with a key derived from the user's password
+ *    (PBKDF2, 100k iterations) via AES-GCM and stored in localStorage — and a
+ *    copy of that same wrapped blob is stored on the server as a backup, so
+ *    history follows the user to a new device. The server stores the blob
+ *    opaque and cannot unwrap it without the password; anyone with the backup
+ *    AND the password can restore the identity. A forgotten password still
+ *    means old history is lost (reset makes a fresh identity).
  *  - Each room has a random 256-bit AES-GCM room key, made in the creator's
  *    browser. It reaches members in two ways:
  *      a) Invite by username: an existing member wraps it for the new member
@@ -23,8 +27,8 @@
  *    12-byte IV per message). The server only ever sees ciphertext + IV.
  *
  * Limits (see README "Security notes"): the server operator could serve
- * malicious JS or add a member; losing your password loses your private key
- * and your old history on a new device; no forward secrecy in v1.
+ * malicious JS or add a member; losing your password loses your old history
+ * (reset makes a fresh identity); no forward secrecy in v1.
  */
 const PolarCrypto = (() => {
   const enc = new TextEncoder();
@@ -81,10 +85,13 @@ const PolarCrypto = (() => {
     return { publicJwk, privateKey: keypair.privateKey };
   }
 
-  async function loadPrivateKey(password) {
-    const stored = localStorage.getItem(LS_KEYS.privateKey);
+  async function loadPrivateKey(password, blob) {
+    // Unwrap the password-wrapped private key. `blob` is the {ciphertext,
+    // iv, salt} object — from localStorage by default, or the server backup
+    // on a new device. Returns null on a wrong password.
+    const stored = blob || storedWrappedBlob();
     if (!stored) return null;
-    const { ciphertext, iv, salt } = JSON.parse(stored);
+    const { ciphertext, iv, salt } = stored;
     const wrapKey = await derivePasswordKey(password, b64.decode(salt));
     let plain;
     try {
@@ -99,6 +106,19 @@ const PolarCrypto = (() => {
     return crypto.subtle.importKey('jwk', jwk, { name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveKey']);
   }
 
+  // The local wrapped blob ({ciphertext, iv, salt}), or null if this device
+  // has no identity. This is what gets uploaded as the key backup.
+  function storedWrappedBlob() {
+    const raw = localStorage.getItem(LS_KEYS.privateKey);
+    return raw ? JSON.parse(raw) : null;
+  }
+
+  // Store a backup blob locally (e.g. restored from the server on a new
+  // device) so this device keeps working without a re-download.
+  function storeWrappedBlob(blob) {
+    localStorage.setItem(LS_KEYS.privateKey, JSON.stringify(blob));
+  }
+
   function hasIdentity() {
     return !!localStorage.getItem(LS_KEYS.privateKey);
   }
@@ -106,6 +126,12 @@ const PolarCrypto = (() => {
   function storedPublicJwk() {
     const raw = localStorage.getItem(LS_KEYS.publicKey);
     return raw ? JSON.parse(raw) : null;
+  }
+
+  // Store a public JWK locally (e.g. after restoring an identity from the
+  // server backup on a new device).
+  function storePublicJwk(jwk) {
+    localStorage.setItem(LS_KEYS.publicKey, JSON.stringify(jwk));
   }
 
   function clearIdentity() {
@@ -206,7 +232,8 @@ const PolarCrypto = (() => {
 
   return {
     b64,
-    generateIdentity, loadPrivateKey, hasIdentity, storedPublicJwk, clearIdentity,
+    generateIdentity, loadPrivateKey, hasIdentity, storedPublicJwk, storePublicJwk, clearIdentity,
+    storedWrappedBlob, storeWrappedBlob,
     generateRoomKey, importRoomKey,
     wrapRoomKey, unwrapRoomKey, wrapRoomKeyForSelf,
     wrapRoomKeyForInvite, unwrapRoomKeyFromInvite,

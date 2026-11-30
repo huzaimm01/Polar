@@ -72,21 +72,59 @@
 
   // ------------------------------------------------------------- identity --
   async function ensureIdentity(password) {
-    // Signup created the identity; login unlocks it with the password.
+    // Login unlocks the identity with the password.
     if (PolarCrypto.hasIdentity()) {
       const key = await PolarCrypto.loadPrivateKey(password);
-      if (!key) throw new Error('Wrong password, or this device has no saved key. (Your private key is locked with your password — if it is lost, old messages cannot be decrypted on a new device.)');
-      state.privateKey = key;
-      return;
+      if (key) {
+        state.privateKey = key;
+        await uploadKeyBackup();
+        return;
+      }
+      // The local key would not unwrap (wrong password, or a stale key left
+      // over from a password reset on another device): try the server
+      // backup with the same password before giving up.
+      if (await restoreKeyBackup(password)) return;
+      throw new Error('Wrong password, or this device has no saved key. (Your private key is locked with your password — if it is lost, old messages cannot be decrypted on a new device.)');
     }
-    // No identity on this device (e.g. signed up elsewhere): generate a fresh
-    // one and upload the new public key. Old rooms' wrapped keys were made
-    // for the old public key, so a member will need to re-invite this user.
+    // No identity on this device: restore the server backup if there is
+    // one, so history follows the user. Otherwise generate a fresh one and
+    // upload the new public key. Old rooms' wrapped keys were made for the
+    // old public key, so a member will need to re-invite this user.
+    if (await restoreKeyBackup(password)) return;
     const { publicJwk, privateKey } = await PolarCrypto.generateIdentity(password);
     state.privateKey = privateKey;
     await api.call('/auth/public-key', { method: 'POST', body: { publicKeyJwk: publicJwk } });
     state.user.publicKeyJwk = publicJwk;
+    await uploadKeyBackup();
     notify('New device: a fresh encryption key was created. Ask a room member to re-invite you to restore old chats.', 'error');
+  }
+
+  // Fetch the server backup and unwrap it with the password. Stores it
+  // locally on success so this device keeps working. Returns true when an
+  // identity was restored, false when there is no backup or the password
+  // does not unwrap it (treated as a login failure by the caller).
+  async function restoreKeyBackup(password) {
+    try {
+      const { wrappedPrivateKey } = await api.call('/auth/key-backup');
+      if (!wrappedPrivateKey) return false;
+      const key = await PolarCrypto.loadPrivateKey(password, wrappedPrivateKey);
+      if (!key) return false;
+      PolarCrypto.storeWrappedBlob(wrappedPrivateKey);
+      if (state.user.publicKeyJwk) PolarCrypto.storePublicJwk(state.user.publicKeyJwk);
+      state.privateKey = key;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  // Best-effort upload of the local wrapped key blob — never blocks login.
+  async function uploadKeyBackup() {
+    const blob = PolarCrypto.storedWrappedBlob();
+    if (!blob) return;
+    try {
+      await api.call('/auth/key-backup', { method: 'POST', body: blob });
+    } catch { /* backup is best-effort; login already succeeded */ }
   }
 
   // ------------------------------------------------------------ room keys --
@@ -102,7 +140,12 @@
       const wrapper = room.members.find((m) => m.id === (room.wrappedBy || state.user.id));
       const wrapperKey = wrapper?.publicKeyJwk;
       if (!wrapperKey) throw new Error('Cannot find the key that wrapped this room key.');
-      return PolarCrypto.unwrapRoomKey(room.wrappedRoomKey, state.privateKey, wrapperKey);
+      try {
+        return await PolarCrypto.unwrapRoomKey(room.wrappedRoomKey, state.privateKey, wrapperKey);
+      } catch {
+        // The wrapped key was made for a previous identity (e.g. after a
+        // password reset): fall through to the invite-code unwrap below.
+      }
     }
     // Invite-code joiner: unwrap with the code, then store a self-wrapped key.
     if (room.inviteWrappedRoomKey && state.lastInviteCode) {
@@ -113,7 +156,7 @@
       room.wrappedBy = state.user.id;
       return key;
     }
-    throw new Error('No room key available. Ask a member to add you to this room.');
+    throw new Error('Could not decrypt this room key. Rejoin the room with its invite code.');
   }
 
   async function createRoom(name) {
@@ -332,6 +375,7 @@
     $('user-name').textContent = u.displayName;
     $('user-pfp').src = avatarFor(u, 80);
     $('user-pfp').alt = u.displayName;
+    $('profile-email').value = u.email || '';
   }
 
   // ------------------------------------------------------------ admin -----
@@ -486,13 +530,15 @@
     afterAuth();
   }
 
-  async function doSignup(displayName, username, password, bio, avatarUrl, signupCode) {
+  async function doSignup(displayName, username, password, bio, avatarUrl, signupCode, email) {
     // Generate the encryption identity first — the public key is uploaded
-    // with the signup request. The private key never leaves this browser.
+    // with the signup request. The private key never leaves this browser
+    // except as a password-wrapped backup (see uploadKeyBackup).
     const { publicJwk } = await PolarCrypto.generateIdentity(password);
     const body = { username, displayName, password, bio, avatarUrl, publicKeyJwk: publicJwk };
     // Friends-only gate: only sent when the instance requires it.
     if (signupCode) body.signupCode = signupCode;
+    if (email) body.email = email;
     const { token, user } = await api.call('/auth/signup', {
       method: 'POST', auth: false, body,
     });
@@ -500,6 +546,7 @@
     state.user = user;
     state.privateKey = await PolarCrypto.loadPrivateKey(password);
     localStorage.setItem('polar:token', token);
+    await uploadKeyBackup();
     afterAuth();
   }
 
@@ -568,19 +615,72 @@
           $('signup-bio').value.trim(),
           $('signup-avatar').value.trim(),
           $('signup-code').value.trim(),
+          $('signup-email').value.trim(),
         );
         notify('Account created.');
       } catch (err) { notify(err.message, 'error'); }
     });
+    $('forgot-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      try {
+        await api.call('/auth/forgot', {
+          method: 'POST', auth: false, body: { email: $('forgot-email').value.trim() },
+        });
+        showAuthForm('login-form');
+        notify('If that email has an account, a reset link is on its way.');
+      } catch (err) { notify(err.message, 'error'); }
+    });
+    $('reset-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      try {
+        await api.call('/auth/reset', {
+          method: 'POST', auth: false,
+          body: { token: state.resetToken, password: $('reset-password').value },
+        });
+        // The reset made a fresh identity: drop the stale local key so the
+        // next login restores the new backup instead of failing to unwrap.
+        PolarCrypto.clearIdentity();
+        state.resetToken = null;
+        history.replaceState(null, '', location.pathname);
+        showAuthForm('login-form');
+        notify('Password changed. Rejoin your rooms with their invite codes to read messages.');
+      } catch (err) { notify(err.message, 'error'); }
+    });
+    function showAuthForm(which) {
+      for (const id of ['login-form', 'signup-form', 'forgot-form', 'reset-form']) {
+        $(id).classList.toggle('hide', id !== which);
+      }
+    }
     $('switch-to-signup').addEventListener('click', (e) => {
       e.preventDefault();
-      $('login-form').classList.add('hide');
-      $('signup-form').classList.remove('hide');
+      showAuthForm('signup-form');
     });
     $('switch-to-login').addEventListener('click', (e) => {
       e.preventDefault();
-      $('signup-form').classList.add('hide');
-      $('login-form').classList.remove('hide');
+      showAuthForm('login-form');
+    });
+    $('switch-to-forgot').addEventListener('click', (e) => {
+      e.preventDefault();
+      showAuthForm('forgot-form');
+    });
+    $('forgot-to-login').addEventListener('click', (e) => {
+      e.preventDefault();
+      showAuthForm('login-form');
+    });
+    $('reset-to-login').addEventListener('click', (e) => {
+      e.preventDefault();
+      state.resetToken = null;
+      history.replaceState(null, '', location.pathname);
+      showAuthForm('login-form');
+    });
+    $('save-email-button').addEventListener('click', async () => {
+      const email = $('profile-email').value.trim();
+      try {
+        const { user } = await api.call('/auth/me', { method: 'PATCH', body: { email } });
+        state.user.email = user.email;
+        $('profile-email').value = user.email || '';
+        notify(email ? 'Email saved.' : 'Email removed.');
+      } catch (err) { notify(err.message, 'error'); }
     });
     $('logout-button').addEventListener('click', () => { logout(); notify('Logged out'); });
 
@@ -685,6 +785,15 @@
     bindEvents();
     wireVoice();
     await applySignupGate();
+    // Reset link: /#/reset?token=... opens the reset form with the token.
+    const resetMatch = location.hash.match(/token=([a-f0-9]+)/);
+    if (resetMatch) {
+      state.resetToken = resetMatch[1];
+      showAuth();
+      $('login-form').classList.add('hide');
+      $('reset-form').classList.remove('hide');
+      return;
+    }
     if (state.token) {
       try {
         const { user } = await api.call('/auth/me');

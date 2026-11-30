@@ -304,6 +304,34 @@ textarea {
     max-width: 180px;
 }
 
+.sky-identity {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+}
+
+/* Email for password reset, under the profile name. Compact on purpose —
+ * it is a utility field, not a second header. */
+.profile-email-row {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+}
+
+.profile-email-row .form-input {
+    max-width: 220px;
+    padding: 4px 8px;
+    font-size: 0.85rem;
+    border-radius: 6px;
+}
+
+.profile-email-row .btn {
+    padding: 4px 10px;
+    font-size: 0.85rem;
+    border-width: 1px;
+}
+
 .sky-constellation {
     position: relative;
     z-index: 1;

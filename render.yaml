@@ -16,3 +16,9 @@ services:
         sync: false
       - key: JWT_SECRET
         generateValue: true
+      - key: SMTP_URL
+        sync: false
+      - key: MAIL_FROM
+        sync: false
+      - key: APP_URL
+        sync: false

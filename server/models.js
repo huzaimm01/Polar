@@ -2,8 +2,15 @@
 // Mongoose models for Polar v2.
 //
 // What the server stores — and what it never sees:
-//  - Users: bcrypt password hashes + public ECDH keys. No plaintext passwords,
-//    no private keys, ever.
+//  - Users: bcrypt password hashes + public ECDH keys + an optional email
+//    (only for password reset) + a password-wrapped copy of the private key
+//    (see below). No plaintext passwords, ever.
+//  - The wrapped private-key backup: the same AES-GCM blob the browser
+//    stores in localStorage, uploaded so history follows the user to a new
+//    device. The server stores it opaque and cannot unwrap it without the
+//    user's password; anyone with the backup AND the password can restore
+//    the identity. A forgotten password still means old history is lost —
+//    a reset creates a fresh identity (see README).
 //  - Rooms: membership + each member's *wrapped* (encrypted) room key.
 //  - Messages: ciphertext + IV only. The server never receives plaintext.
 const mongoose = require('mongoose');
@@ -16,12 +23,27 @@ const userSchema = new mongoose.Schema({
   displayName: { type: String, required: true, trim: true, maxlength: 60 },
   bio: { type: String, default: '', maxlength: 280 },
   avatarUrl: { type: String, default: '' },
+  // Optional email, used only for password reset. Null until the user adds
+  // one (at signup or from their profile). Unique when set — a reset link
+  // has to identify exactly one account. Partial index: only string emails
+  // are indexed, so any number of users can have no email. (A sparse index
+  // would NOT do: MongoDB still indexes explicit nulls, and the second
+  // user with email null would fail with E11000.)
+  email: { type: String, default: null, lowercase: true, trim: true, maxlength: 120 },
   passwordHash: { type: String, required: true, select: false },
   // Public ECDH P-256 key (JWK) for wrapping room keys. The matching private
-  // key lives only in the user's browser, encrypted with their password.
+  // key lives in the user's browser, encrypted with their password.
   publicKeyJwk: { type: mongoose.Schema.Types.Mixed, default: null },
+  // Password-wrapped private key, same {ciphertext, iv, salt} JSON the
+  // browser stores in localStorage (see public/crypto.js). Opaque to the
+  // server — it never decrypts it. Null until the client uploads a backup.
+  wrappedPrivateKey: { type: mongoose.Schema.Types.Mixed, default: null },
   createdAt: { type: Date, default: Date.now },
 });
+userSchema.index(
+  { email: 1 },
+  { unique: true, partialFilterExpression: { email: { $type: 'string' } } },
+);
 
 const memberSchema = new mongoose.Schema({
   user: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
@@ -60,8 +82,18 @@ const messageSchema = new mongoose.Schema({
 });
 messageSchema.index({ room: 1, createdAt: 1 });
 
+// Single-use password-reset tokens. Only the sha256 of the token is stored
+// (the raw token only ever travels in the emailed link), and rows expire
+// after 1 hour via the TTL index. The reset handler deletes the row on use.
+const passwordResetSchema = new mongoose.Schema({
+  userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true, index: true },
+  tokenHash: { type: String, required: true, unique: true },
+  expiresAt: { type: Date, required: true, index: { expireAfterSeconds: 0 } },
+});
+
 module.exports = {
   User: mongoose.model('User', userSchema),
   Room: mongoose.model('Room', roomSchema),
   Message: mongoose.model('Message', messageSchema),
+  PasswordReset: mongoose.model('PasswordReset', passwordResetSchema),
 };

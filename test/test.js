@@ -6,8 +6,11 @@
  * plaintext), both members decrypting, socket delivery to members, and
  * rejection for non-members / unauthenticated sockets. Also verifies the
  * friends-only signup gate (SIGNUP_CODE), the owner admin role
- * (OWNER_USERNAME), and the fail-fast boot when MONGODB_URI is missing
- * (child process).
+ * (OWNER_USERNAME), password reset via email (forgot/reset, single-use
+ * 1-hour tokens, identity rotation), the email field (validation, unique,
+ * PATCH /auth/me), the password-wrapped key backup (round trip restores
+ * history on a second device), and the fail-fast boot when MONGODB_URI is
+ * missing (child process).
  */
 const { test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
@@ -67,6 +70,31 @@ async function decryptMessage(roomKey, ciphertextB64, ivB64) {
   return dec.decode(plain);
 }
 
+// --- password-wrap mirror (same format as public/crypto.js) -----------------
+// Wraps a private key with a password: PBKDF2 100k + AES-GCM, producing the
+// {ciphertext, iv, salt} blob the key-backup endpoints store opaque.
+async function wrapPrivateKey(password, privateKey) {
+  const jwk = await subtle.exportKey('jwk', privateKey);
+  const salt = globalThis.crypto.getRandomValues(new Uint8Array(16));
+  const base = await subtle.importKey('raw', enc.encode(password), 'PBKDF2', false, ['deriveKey']);
+  const wrapKey = await subtle.deriveKey(
+    { name: 'PBKDF2', salt, iterations: 100000, hash: 'SHA-256' },
+    base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+  const iv = globalThis.crypto.getRandomValues(new Uint8Array(12));
+  const ct = await subtle.encrypt({ name: 'AES-GCM', iv }, wrapKey, enc.encode(JSON.stringify(jwk)));
+  return { ciphertext: b64e(ct), iv: b64e(iv), salt: b64e(salt) };
+}
+async function unwrapBlob(blob, password) {
+  const base = await subtle.importKey('raw', enc.encode(password), 'PBKDF2', false, ['deriveKey']);
+  const wrapKey = await subtle.deriveKey(
+    { name: 'PBKDF2', salt: new Uint8Array(b64d(blob.salt)), iterations: 100000, hash: 'SHA-256' },
+    base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+  const plain = await subtle.decrypt(
+    { name: 'AES-GCM', iv: new Uint8Array(b64d(blob.iv)) }, wrapKey, b64d(blob.ciphertext));
+  const jwk = JSON.parse(dec.decode(plain));
+  return subtle.importKey('jwk', jwk, { name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveKey']);
+}
+
 // --- server harness ----------------------------------------------------------
 let mongod;
 let server;
@@ -80,14 +108,33 @@ async function api(path, { method = 'GET', token, body } = {}) {
   return { status: res.status, data };
 }
 
-async function signup(username, displayName) {
+async function signup(username, displayName, email) {
   const id = await genIdentity();
-  const { status, data } = await api('/api/auth/signup', {
-    method: 'POST',
-    body: { username, displayName, password: 'testpass123', publicKeyJwk: id.publicJwk },
-  });
+  const body = { username, displayName, password: 'testpass123', publicKeyJwk: id.publicJwk };
+  if (email) body.email = email;
+  const { status, data } = await api('/api/auth/signup', { method: 'POST', body });
   assert.equal(status, 201, `signup ${username}: ${JSON.stringify(data)}`);
   return { ...data, identity: id };
+}
+
+// Forgot-password for an email, capturing the reset token from the mail
+// log. With SMTP unset the server logs the message (see server/mail.js),
+// so the token is recoverable in tests only — never in production use.
+async function forgotAndCaptureToken(email) {
+  const { PasswordReset } = require('../server/models');
+  const logs = [];
+  const origLog = console.log;
+  console.log = (...args) => { logs.push(args.join(' ')); };
+  try {
+    const res = await api('/api/auth/forgot', { method: 'POST', body: { email } });
+    assert.equal(res.status, 200, JSON.stringify(res.data));
+    assert.equal(res.data.ok, true);
+  } finally {
+    console.log = origLog;
+  }
+  const m = logs.join('\n').match(/token=([a-f0-9]{64})/);
+  assert.ok(m, `reset link was logged, got: ${logs.join(' | ')}`);
+  return { token: m[1], PasswordReset };
 }
 
 // Signup without asserting — for gate tests that expect 403s. `extra` merges
@@ -459,6 +506,181 @@ test('config: TURN credentials are never served anonymously, only to logged-in u
       else process.env[key] = val;
     }
   }
+});
+
+test('email: signup validates format and uniqueness; PATCH /auth/me sets and clears it', async () => {
+  const bad = await rawSignup('bademail', { email: 'not-an-email' });
+  assert.equal(bad.status, 400);
+  assert.match(bad.data.error || '', /email/i);
+
+  const first = await signup('emailone', 'Email One', 'dup@test.local');
+  assert.equal(first.user.email, 'dup@test.local');
+  const clash = await rawSignup('emailtwo', { email: 'dup@test.local' });
+  assert.equal(clash.status, 409);
+  assert.match(clash.data.error || '', /email/i);
+
+  // PATCH: set, clash with another user's email, invalid, clear.
+  const set = await api('/api/auth/me', {
+    method: 'PATCH', token: first.token, body: { email: 'EmailOne@Example.com' },
+  });
+  assert.equal(set.status, 200, JSON.stringify(set.data));
+  assert.equal(set.data.user.email, 'emailone@example.com'); // lowercased
+  const other = await signup('emailthree', 'Email Three');
+  assert.equal((await api('/api/auth/me', {
+    method: 'PATCH', token: other.token, body: { email: 'emailone@example.com' },
+  })).status, 409);
+  assert.equal((await api('/api/auth/me', {
+    method: 'PATCH', token: other.token, body: { email: 'nope' },
+  })).status, 400);
+  const cleared = await api('/api/auth/me', {
+    method: 'PATCH', token: first.token, body: { email: '' },
+  });
+  assert.equal(cleared.status, 200);
+  assert.equal(cleared.data.user.email, '');
+  // Unauthenticated -> 401.
+  assert.equal((await api('/api/auth/me', { method: 'PATCH', body: { email: 'x@test.local' } })).status, 401);
+});
+
+test('password reset: forgot is generic, reset rotates identity, token is single-use', async () => {
+  const { PasswordReset } = require('../server/models');
+  const sha = (s) => require('node:crypto').createHash('sha256').update(s).digest('hex');
+
+  // Unknown email: same answer, no token row created (no enumeration).
+  const before = await PasswordReset.countDocuments();
+  const ghost = await api('/api/auth/forgot', { method: 'POST', body: { email: 'nobody@test.local' } });
+  assert.equal(ghost.status, 200);
+  assert.equal(ghost.data.ok, true);
+  assert.equal(await PasswordReset.countDocuments(), before);
+  // Invalid email format -> 400.
+  assert.equal((await api('/api/auth/forgot', { method: 'POST', body: { email: 'nope' } })).status, 400);
+
+  const user = await signup('resetuser', 'Reset User', 'resetuser@test.local');
+  const { token } = await forgotAndCaptureToken('resetuser@test.local');
+  const row = await PasswordReset.findOne({ userId: user.user.id });
+  assert.ok(row);
+  assert.equal(row.tokenHash, sha(token));
+  assert.ok(row.expiresAt > new Date());
+
+  // Reset with a too-short password -> 400, token still valid (not consumed).
+  assert.equal((await api('/api/auth/reset', {
+    method: 'POST', body: { token, password: 'short' },
+  })).status, 400);
+  assert.ok(await PasswordReset.findOne({ tokenHash: sha(token) }));
+
+  // Valid reset.
+  const done = await api('/api/auth/reset', {
+    method: 'POST', body: { token, password: 'newpass456' },
+  });
+  assert.equal(done.status, 200, JSON.stringify(done.data));
+  assert.equal(done.data.ok, true);
+  // Single-use: the row is gone, same token fails now.
+  assert.equal(await PasswordReset.findOne({ tokenHash: sha(token) }), null);
+  assert.equal((await api('/api/auth/reset', {
+    method: 'POST', body: { token, password: 'anotherpass1' },
+  })).status, 400);
+  // Garbage token -> 400.
+  assert.equal((await api('/api/auth/reset', {
+    method: 'POST', body: { token: 'a'.repeat(64), password: 'anotherpass1' },
+  })).status, 400);
+
+  // New password works, old one does not.
+  assert.equal((await api('/api/auth/login', {
+    method: 'POST', body: { username: 'resetuser', password: 'testpass123' },
+  })).status, 401);
+  const loggedIn = await api('/api/auth/login', {
+    method: 'POST', body: { username: 'resetuser', password: 'newpass456' },
+  });
+  assert.equal(loggedIn.status, 200, JSON.stringify(loggedIn.data));
+
+  // Identity rotated: new public key, and the backup is the fresh identity's
+  // blob — it unwraps with the NEW password to the matching private key.
+  const me = await api('/api/auth/me', { token: loggedIn.data.token });
+  assert.equal(me.status, 200);
+  assert.notEqual(JSON.stringify(me.data.user.publicKeyJwk), JSON.stringify(user.user.publicKeyJwk));
+  const backup = await api('/api/auth/key-backup', { token: loggedIn.data.token });
+  assert.equal(backup.status, 200);
+  assert.ok(backup.data.wrappedPrivateKey);
+  assert.ok(backup.data.wrappedPrivateKey.ciphertext && backup.data.wrappedPrivateKey.iv && backup.data.wrappedPrivateKey.salt);
+  const restoredKey = await unwrapBlob(backup.data.wrappedPrivateKey, 'newpass456');
+  const restoredPub = await subtle.exportKey('jwk', restoredKey);
+  // The unwrapped private key's public half matches the new public key.
+  const expectedPub = await subtle.importKey('jwk', me.data.user.publicKeyJwk, { name: 'ECDH', namedCurve: 'P-256' }, true, []);
+  const expectedJwk = await subtle.exportKey('jwk', expectedPub);
+  assert.equal(restoredPub.x, expectedJwk.x);
+  assert.equal(restoredPub.y, expectedJwk.y);
+  // The old password does not unwrap the new backup.
+  await assert.rejects(unwrapBlob(backup.data.wrappedPrivateKey, 'testpass123'));
+});
+
+test('password reset: expired token is rejected', async () => {
+  const { PasswordReset } = require('../server/models');
+  const sha = (s) => require('node:crypto').createHash('sha256').update(s).digest('hex');
+  await signup('expireuser', 'Expire User', 'expireuser@test.local');
+  const { token } = await forgotAndCaptureToken('expireuser@test.local');
+  await PasswordReset.updateOne({ tokenHash: sha(token) }, { expiresAt: new Date(Date.now() - 1000) });
+  assert.equal((await api('/api/auth/reset', {
+    method: 'POST', body: { token, password: 'newpass456' },
+  })).status, 400);
+  // The expired row was consumed (single-use delete on lookup).
+  assert.equal(await PasswordReset.findOne({ tokenHash: sha(token) }), null);
+});
+
+test('key backup: round trip restores history on a second device; replace, not duplicate; null when none', async () => {
+  // Unauthenticated -> 401.
+  assert.equal((await api('/api/auth/key-backup')).status, 401);
+  assert.equal((await api('/api/auth/key-backup', { method: 'POST', body: {} })).status, 401);
+
+  const alice = await signup('backupuser', 'Backup User');
+  // No backup yet -> null.
+  assert.deepEqual((await api('/api/auth/key-backup', { token: alice.token })).data, { wrappedPrivateKey: null });
+
+  // Invalid blob -> 400.
+  assert.equal((await api('/api/auth/key-backup', {
+    method: 'POST', token: alice.token, body: { ciphertext: 'x' },
+  })).status, 400);
+
+  // Upload the wrapped blob (client-side wrap of the signup identity).
+  const blob = await wrapPrivateKey('testpass123', alice.identity.privateKey);
+  assert.equal((await api('/api/auth/key-backup', {
+    method: 'POST', token: alice.token, body: blob,
+  })).status, 200);
+  const got = await api('/api/auth/key-backup', { token: alice.token });
+  assert.deepEqual(got.data.wrappedPrivateKey, blob);
+
+  // Alice creates a room and sends a message.
+  const roomKey = await subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt', 'decrypt']);
+  const selfWrapped = await wrapRoomKey(roomKey, alice.identity.privateKey, alice.identity.publicJwk);
+  const created = await api('/api/rooms', {
+    method: 'POST', token: alice.token,
+    body: { name: 'backup room', wrappedRoomKey: selfWrapped, inviteWrappedRoomKey: selfWrapped },
+  });
+  assert.equal(created.status, 201);
+  const room = created.data.room;
+  const plaintext = 'backup restores this 67890';
+  const payload = await encryptMessage(roomKey, plaintext);
+  assert.equal((await api(`/api/rooms/${room.id}/messages`, {
+    method: 'POST', token: alice.token, body: payload,
+  })).status, 201);
+
+  // Second device: fresh client state, no local identity. Fetch the backup,
+  // unwrap it with the password, and the room history decrypts.
+  const fresh = await api('/api/auth/key-backup', { token: alice.token });
+  const deviceTwoKey = await unwrapBlob(fresh.data.wrappedPrivateKey, 'testpass123');
+  const deviceTwoPub = await subtle.exportKey('jwk', deviceTwoKey);
+  assert.equal(deviceTwoPub.x, alice.identity.publicJwk.x);
+  assert.equal(deviceTwoPub.y, alice.identity.publicJwk.y);
+  const history = await api(`/api/rooms/${room.id}/messages`, { token: alice.token });
+  assert.equal(history.data.messages.length, 1);
+  const storedMsg = history.data.messages[0];
+  const deviceTwoRoomKey = await unwrapRoomKey(room.wrappedRoomKey, deviceTwoKey, alice.identity.publicJwk);
+  assert.equal(await decryptMessage(deviceTwoRoomKey, storedMsg.ciphertext, storedMsg.iv), plaintext);
+
+  // Re-upload replaces the backup (one field, not a list).
+  const blob2 = await wrapPrivateKey('testpass123', alice.identity.privateKey);
+  assert.equal((await api('/api/auth/key-backup', {
+    method: 'POST', token: alice.token, body: blob2,
+  })).status, 200);
+  assert.deepEqual((await api('/api/auth/key-backup', { token: alice.token })).data.wrappedPrivateKey, blob2);
 });
 
 test('boot fails fast with a clear message when MONGODB_URI is missing', async () => {
