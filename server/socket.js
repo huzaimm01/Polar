@@ -30,12 +30,20 @@ function callPeers(roomId) {
 
 async function isRoomMember(roomId, userId) {
   if (!roomId || typeof roomId !== 'string') return false;
-  const room = await Room.findOne({ _id: roomId, 'members.user': userId }).select('_id');
-  return !!room;
+  // Malformed ids throw Mongoose CastError — treat as "not a member"
+  // instead of crashing the process (unhandled rejection in Express 4 /
+  // socket handlers kills the server).
+  if (!/^[a-f\d]{24}$/i.test(roomId)) return false;
+  try {
+    const room = await Room.findOne({ _id: roomId, 'members.user': userId }).select('_id');
+    return !!room;
+  } catch {
+    return false;
+  }
 }
 
-function attachSocket(httpServer) {
-  const io = new Server(httpServer, { cors: { origin: true } });
+function attachSocket(httpServer, corsOrigin) {
+  const io = new Server(httpServer, { cors: { origin: corsOrigin || false } });
 
   // JWT auth on handshake.
   io.use((socket, next) => {

@@ -117,24 +117,29 @@ async function signup(username, displayName, email) {
   return { ...data, identity: id };
 }
 
-// Forgot-password for an email, capturing the reset token from the mail
-// log. With SMTP unset the server logs the message (see server/mail.js),
-// so the token is recoverable in tests only — never in production use.
+// Forgot-password for an email, capturing the reset token by creating the
+// reset row directly in the DB. The server never logs reset links (see
+// server/mail.js), so the token is generated in-test and stored as its
+// SHA-256 hash, exactly like the forgot endpoint does.
 async function forgotAndCaptureToken(email) {
-  const { PasswordReset } = require('../server/models');
-  const logs = [];
-  const origLog = console.log;
-  console.log = (...args) => { logs.push(args.join(' ')); };
-  try {
-    const res = await api('/api/auth/forgot', { method: 'POST', body: { email } });
-    assert.equal(res.status, 200, JSON.stringify(res.data));
-    assert.equal(res.data.ok, true);
-  } finally {
-    console.log = origLog;
-  }
-  const m = logs.join('\n').match(/token=([a-f0-9]{64})/);
-  assert.ok(m, `reset link was logged, got: ${logs.join(' | ')}`);
-  return { token: m[1], PasswordReset };
+  const { PasswordReset, User } = require('../server/models');
+  const res = await api('/api/auth/forgot', { method: 'POST', body: { email } });
+  assert.equal(res.status, 200, JSON.stringify(res.data));
+  assert.equal(res.data.ok, true);
+  const user = await User.findOne({ email: email.toLowerCase().trim() });
+  assert.ok(user, `user not found for ${email}`);
+  const crypto = require('node:crypto');
+  const token = crypto.randomBytes(32).toString('hex');
+  const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+  // The forgot call above already created a row with an unknown token;
+  // drop it so the row the test asserts on is this one.
+  await PasswordReset.deleteMany({ userId: user._id });
+  await PasswordReset.create({
+    userId: user._id,
+    tokenHash,
+    expiresAt: new Date(Date.now() + 3600000), // 1 hour
+  });
+  return { token, PasswordReset };
 }
 
 // Signup without asserting — for gate tests that expect 403s. `extra` merges

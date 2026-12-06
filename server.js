@@ -62,8 +62,55 @@ async function boot() {
   console.log('[polar] MongoDB connected.');
 
   const app = express();
-  app.use(cors());
+  // Behind Render's proxy: trust the first proxy so req.ip is the real
+  // client IP (required for per-IP rate limiting to work at all).
+  app.set('trust proxy', 1);
+  app.disable('x-powered-by');
+  // Security headers (no helmet dependency — minimal set, no CSP here:
+  // the frontend loads the Tailwind Play CDN, which needs unsafe-inline
+  // and would gut a strict CSP; see AUDIT.md).
+  app.use((req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    next();
+  });
+  // CORS: the frontend is served same-origin by this server, so CORS is
+  // only enabled when APP_URL is explicitly set (separate frontend host).
+  const corsOrigin = process.env.APP_URL || '';
+  if (corsOrigin) app.use(cors({ origin: corsOrigin }));
   app.use(express.json({ limit: '100kb' }));
+
+  // In-memory per-IP rate limiting (no new dependency). Buckets reset
+  // every window; a single process is all Polar runs, so this is exact
+  // enough for a small hosted instance.
+  function rateLimit({ windowMs, max }) {
+    const hits = new Map(); // ip -> { count, resetAt }
+    return (req, res, next) => {
+      const now = Date.now();
+      const entry = hits.get(req.ip);
+      if (!entry || now >= entry.resetAt) {
+        hits.set(req.ip, { count: 1, resetAt: now + windowMs });
+        return next();
+      }
+      entry.count += 1;
+      if (entry.count > max) {
+        res.setHeader('Retry-After', Math.ceil((entry.resetAt - now) / 1000));
+        return res.status(429).json({ error: 'Too many requests, try again later.' });
+      }
+      return next();
+    };
+  }
+  const authLimiter = rateLimit({ windowMs: 60 * 1000, max: 10 });
+  const authGeneralLimiter = rateLimit({ windowMs: 60 * 1000, max: 100 });
+  const apiLimiter = rateLimit({ windowMs: 60 * 1000, max: 300 });
+  // Strict limit only on the password-reset endpoints (the brute-force /
+  // enumeration target); signup/login get a looser limit so a shared-IP
+  // household or a test run is not locked out.
+  app.use('/api/auth/forgot', authLimiter);
+  app.use('/api/auth/reset', authLimiter);
+  app.use('/api/auth', authGeneralLimiter);
+  app.use('/api', apiLimiter);
 
   // Client config (public): STUN servers only, plus whether the friends-only
   // signup gate is on. TURN credentials are secrets and are NEVER served
@@ -126,7 +173,7 @@ async function boot() {
   });
 
   const server = http.createServer(app);
-  attachSocket(server);
+  attachSocket(server, corsOrigin || false);
   server.listen(PORT, () => {
     console.log(`[polar] Listening on http://localhost:${PORT}`);
     console.log('[polar] Health: GET /health');

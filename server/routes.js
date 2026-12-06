@@ -10,6 +10,15 @@ const { sendMail } = require('./mail');
 
 const router = express.Router();
 
+// Malformed :id values throw Mongoose CastError on findById, and in
+// Express 4 an uncaught async rejection crashes the process — so any
+// authenticated user could DoS the server with a bad id. Validate the id
+// inside each handler (after the auth/ownership checks, so a non-owner
+// still gets 403 rather than a 404 that leaks id validity).
+function isObjectId(id) {
+  return typeof id === 'string' && /^[a-f\d]{24}$/i.test(id);
+}
+
 function isValidUsername(name) {
   return typeof name === 'string' && /^[a-z0-9_]{3,20}$/.test(name);
 }
@@ -85,13 +94,16 @@ function inviteCode() {
 }
 
 async function loadRoomOr404(req, res) {
+  if (!isObjectId(req.params.id)) { res.status(404).json({ error: 'Room not found' }); return null; }
   const room = await Room.findById(req.params.id).populate('members.user', 'username displayName avatarUrl publicKeyJwk');
   if (!room) { res.status(404).json({ error: 'Room not found' }); return null; }
   return room;
 }
 
 function isMember(room, userId) {
-  return room.members.some((m) => m.user._id.toString() === userId);
+  // Members may be populated (m.user is a User doc) or not (m.user is the
+  // raw ObjectId, e.g. on the unpopulated findById in the message routes).
+  return room.members.some((m) => String(m.user?._id ?? m.user) === userId);
 }
 
 function roomShape(room, myUserId) {
@@ -368,6 +380,7 @@ router.post('/rooms', requireAuth, async (req, res) => {
 // the room and posts it here. Creator only.
 router.post('/rooms/:id/invite-key', requireAuth, async (req, res) => {
   const { inviteWrappedRoomKey } = req.body || {};
+  if (!isObjectId(req.params.id)) return res.status(404).json({ error: 'Room not found' });
   const room = await Room.findById(req.params.id);
   if (!room) return res.status(404).json({ error: 'Room not found' });
   if (room.createdBy.toString() !== req.user.sub) {
@@ -464,6 +477,7 @@ router.post('/rooms/:id/wrapped-key', requireAuth, async (req, res) => {
 // ------------------------------------------------------------- messages -----
 // Bodies are { ciphertext, iv } — both base64. No plaintext field exists.
 router.get('/rooms/:id/messages', requireAuth, async (req, res) => {
+  if (!isObjectId(req.params.id)) return res.status(404).json({ error: 'Room not found' });
   const room = await Room.findById(req.params.id);
   if (!room) return res.status(404).json({ error: 'Room not found' });
   if (!isMember(room, req.user.sub)) return res.status(403).json({ error: 'You are not a member of this room.' });
@@ -486,6 +500,7 @@ router.get('/rooms/:id/messages', requireAuth, async (req, res) => {
 
 router.post('/rooms/:id/messages', requireAuth, async (req, res) => {
   const { ciphertext, iv } = req.body || {};
+  if (!isObjectId(req.params.id)) return res.status(404).json({ error: 'Room not found' });
   const room = await Room.findById(req.params.id);
   if (!room) return res.status(404).json({ error: 'Room not found' });
   if (!isMember(room, req.user.sub)) return res.status(403).json({ error: 'You are not a member of this room.' });
@@ -541,6 +556,7 @@ router.get('/admin/rooms', requireOwner, async (req, res) => {
 
 // Delete a room and all of its messages. Members just lose the room.
 router.delete('/admin/rooms/:id', requireOwner, async (req, res) => {
+  if (!isObjectId(req.params.id)) return res.status(404).json({ error: 'Room not found' });
   const room = await Room.findById(req.params.id);
   if (!room) return res.status(404).json({ error: 'Room not found' });
   await Message.deleteMany({ room: room._id });
@@ -556,6 +572,7 @@ router.delete('/admin/users/:id', requireOwner, async (req, res) => {
   if (req.params.id === req.user.sub) {
     return res.status(403).json({ error: 'You cannot delete your own account.' });
   }
+  if (!isObjectId(req.params.id)) return res.status(404).json({ error: 'User not found' });
   const user = await User.findById(req.params.id);
   if (!user) return res.status(404).json({ error: 'User not found' });
   await Message.deleteMany({ sender: user._id });
