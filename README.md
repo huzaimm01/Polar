@@ -1,9 +1,6 @@
 # Polar v2 — Connect Your Circle
 
-Real chat rooms for you and your friends, end-to-end encrypted. Polar v1 was a
-single static page with fake users (`password123` for everyone), messages in
-`localStorage`, and a typing indicator that lied. V2 is a real backend: one
-MongoDB connection string is all it takes to deploy.
+Real chat rooms for you and your friends, end-to-end encrypted. one MongoDB connection string is all it takes to deploy.
 
 ## Deploy in 3 steps
 
